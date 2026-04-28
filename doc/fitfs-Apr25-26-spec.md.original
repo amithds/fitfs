@@ -1,0 +1,843 @@
+# Filesystem Spec: Storage-Optimized Git-Style Checkout
+
+**Version:** 0.3.0  
+**Language:** Go  
+**Optimization Target:** Storage efficiency — deduplication, diffing, and lightweight copies  
+**Design Paradigm:** Spec-Driven Development (SDD)
+
+---
+
+## 1. Overview
+
+This document specifies a Git-style filesystem (`fitfs`) that supports efficient `checkout` operations across named snapshots (commits). The central design goal is **minimizing storage footprint** by:
+
+- Content-addressable blob storage (deduplication across snapshots)
+- Delta compression (storing diffs between file versions rather than full copies)
+- Lazy materialization (files are only written to disk when accessed)
+- Copy-on-write (COW) semantics for working trees
+- **Lightweight clones** — instantaneous, near-zero-cost copies of a repository's working files, backed by hardlinks or reflinks, where unmodified files consume no additional disk space
+
+The primary user workflow driving v0.2 is:
+
+1. A user downloads or creates a Git repository (the **origin**).
+2. They run `fitfs clone --local` (or `fitfs worktree add`) to create a **lightweight copy** of that repository in a new directory.
+3. The copy appears as a full working tree but physically shares all unmodified files with the origin via hardlinks or reflinks.
+4. The user edits files in the copy. Only modified files are written as new data; everything else remains shared and costs no extra space.
+5. The copy has its own independent `HEAD`, index, and staging area — changes in the copy do not affect the origin.
+
+This spec defines the **data model**, **file/directory structure**, **API contracts**, and **user-facing feature requirements** for the system.
+
+---
+
+## 2. Glossary
+
+| Term | Definition |
+|------|------------|
+| **Blob** | The raw content of a file, stored by its content hash (SHA-256) |
+| **Delta** | A binary diff between two blobs, used to reconstruct a blob from a base |
+| **Tree** | A directory snapshot: maps filenames to blob hashes or subtree hashes |
+| **Commit** | A named, immutable snapshot pointing to a root Tree |
+| **Ref** | A named pointer to a Commit (e.g. `main`, `v1.0`) |
+| **Index** | The staging area — the mutable working state before a commit |
+| **Object Store** | The content-addressable store holding all Blobs, Deltas, and Trees |
+| **Pack** | A compressed bundle of multiple objects, stored together on disk |
+| **Checkout** | The operation of materializing a Commit's Tree into the working directory |
+| **Lightweight Clone** | A copy of a repository's working tree that shares unmodified files with the origin via hardlinks or reflinks — no data is duplicated until a file is modified |
+| **Worktree** | An independent working directory linked to a repository's object store; multiple worktrees can share the same object store |
+| **Hardlink** | A filesystem-level alias: two directory entries pointing at the same inode. Zero extra space. Available on all POSIX filesystems |
+| **Reflink** | A copy-on-write clone at the block level (btrfs, XFS, APFS). Zero extra space until modified, then only changed blocks diverge. Preferred over hardlinks when available |
+| **Shared Object Store** | An object store that is read by multiple worktrees; the origin's `.fitfs/objects/` directory, referenced by path in each linked worktree's config |
+| **Origin** | The source repository from which a lightweight clone is created |
+
+---
+
+## 3. Data Model
+
+### 3.1 Object Types
+
+All objects are identified by their **SHA-256 hash** (hex-encoded, 64 chars). There are four object types:
+
+#### 3.1.1 Blob
+
+Represents raw file content.
+
+```
+BlobObject {
+    Type    : "blob"
+    Size    : uint64          // uncompressed byte length
+    Content : []byte          // raw file content (zstd-compressed on disk)
+}
+```
+
+#### 3.1.2 Delta
+
+Represents a file version as a diff from a base blob. Enables deduplication of near-duplicate content.
+
+```
+DeltaObject {
+    Type    : "delta"
+    BaseID  : [64]byte        // SHA-256 of the base blob or delta
+    Ops     : []DeltaOp       // sequence of copy/insert operations
+    Size    : uint64          // uncompressed size of reconstructed content
+}
+
+DeltaOp {
+    Kind   : CopyOp | InsertOp
+    Offset : uint64           // source offset (CopyOp only)
+    Length : uint32           // bytes to copy or insert
+    Data   : []byte           // literal bytes (InsertOp only)
+}
+```
+
+A delta chain MUST NOT exceed **depth 50** to bound reconstruction cost.
+
+#### 3.1.3 Tree
+
+Represents a directory. Entries are sorted lexicographically by name.
+
+```
+TreeObject {
+    Type    : "tree"
+    Entries : []TreeEntry
+}
+
+TreeEntry {
+    Name    : string          // filename (no path separators)
+    Mode    : FileMode        // unix permission bits (0644, 0755, 0120000 for symlink)
+    ObjID   : [64]byte        // SHA-256 of a blob, delta, or subtree
+    ObjType : "blob" | "delta" | "tree"
+}
+```
+
+#### 3.1.4 WorktreeRecord
+
+Stored in the origin's `.fitfs/worktrees/<id>/` directory. Tracks all linked lightweight clones.
+
+```
+WorktreeRecord {
+    ID        : string        // UUID v4, assigned at clone time
+    Path      : string        // absolute path to the linked worktree root
+    HEAD      : [64]byte      // last known commit ID for this worktree
+    CreatedAt : time.Time
+    Locked    : bool          // if true, GC must not prune objects this worktree needs
+}
+```
+
+#### 3.1.5 Commit
+
+Represents a named snapshot.
+
+```
+CommitObject {
+    Type      : "commit"
+    RootTree  : [64]byte      // SHA-256 of the root TreeObject
+    Parents   : [][64]byte    // 0 (initial), 1 (normal), or 2 (merge) parents
+    Author    : Identity
+    Timestamp : time.Time     // RFC3339, UTC
+    Message   : string
+}
+
+Identity {
+    Name  : string
+    Email : string
+}
+```
+
+---
+
+## 4. File & Directory Structure
+
+### 4.1 Origin Repository
+
+```
+<origin>/
+├── .fitfs/
+│   ├── config                   # Repository config (TOML)
+│   ├── HEAD                     # Current ref name or detached commit ID
+│   ├── refs/
+│   │   ├── heads/               # Branch refs (one file per branch)
+│   │   │   └── main             # Contains a commit SHA-256
+│   │   └── tags/                # Tag refs
+│   ├── objects/
+│   │   ├── loose/               # Loose objects: <first2>/<remaining62>
+│   │   │   └── ab/
+│   │   │       └── cdef...      # zstd-compressed object file
+│   │   └── packs/               # Pack files for compacted storage
+│   │       ├── pack-<hash>.pack
+│   │       └── pack-<hash>.idx
+│   ├── worktrees/               # Registry of linked lightweight clones
+│   │   └── <uuid>/
+│   │       ├── record           # TOML-serialized WorktreeRecord
+│   │       └── locked           # Present if worktree is locked
+│   ├── index                    # Binary staging index (see §5.3)
+│   └── tmp/                     # Atomic write staging (cleaned on startup)
+└── <working files>/             # Materialized working directory
+```
+
+### 4.2 Linked Worktree (Lightweight Clone)
+
+A lightweight clone does **not** duplicate the object store. It holds only its own mutable state.
+
+```
+<clone>/
+├── .fitfs/
+│   ├── config                   # TOML config; contains `objectstore` pointing to origin
+│   │                            # e.g. objectstore = "/path/to/origin/.fitfs/objects"
+│   ├── HEAD                     # This worktree's current ref or commit ID (independent)
+│   ├── refs/                    # This worktree's own local refs (branches, tags)
+│   │   └── heads/
+│   ├── index                    # This worktree's own staging index
+│   ├── worktree-id              # Plain text: UUID matching origin's worktrees/<uuid>/
+│   └── tmp/
+└── <working files>/             # Hardlinked or reflinked from origin working files
+                                 # Modified files are private copies (diverged inodes)
+```
+
+**Key invariant:** A linked worktree's `.fitfs/config` MUST contain an `objectstore` key with an absolute path to the origin's object store. The worktree never writes to this path — it is read-only from the clone's perspective.
+
+### 4.3 Loose Object Layout
+
+Each object is stored at:
+```
+.fitfs/objects/loose/<hex[0:2]>/<hex[2:64]>
+```
+
+The file is a zstd-compressed byte stream:
+```
+[4 bytes: magic "FOBJ"] [1 byte: object type] [8 bytes: uint64 size] [N bytes: serialized object body]
+```
+
+### 4.4 Pack File Format
+
+Packs are used to bundle many loose objects for compactness and read performance.
+
+**Pack file (`.pack`):**
+```
+[8 bytes: magic + version] [4 bytes: object count] [N × object entries] [20 bytes: SHA-1 checksum]
+```
+
+Each object entry:
+```
+[1 byte: type + size encoding (varint)] [zstd-compressed object data]
+```
+
+**Pack index (`.idx`):**
+```
+[Fan-out table: 256 × uint32]    // cumulative object count per first byte
+[Object IDs: N × 32 bytes]       // sorted SHA-256 hashes
+[Offsets: N × uint64]            // byte offset of each object in .pack
+[CRC32: N × uint32]              // per-object checksum
+```
+
+---
+
+## 5. API Contracts
+
+All public interfaces are defined as Go interfaces and structs.
+
+### 5.1 ObjectStore
+
+```go
+// ObjectStore is the content-addressable backend. All methods are safe for
+// concurrent use. Writes are atomic (write to tmp/, then rename).
+type ObjectStore interface {
+    // Write stores an object and returns its SHA-256 ID.
+    // If the object already exists (same hash), Write is a no-op.
+    Write(obj Object) (ID, error)
+
+    // Read retrieves an object by ID. Returns ErrNotFound if absent.
+    Read(id ID) (Object, error)
+
+    // Exists reports whether an object with the given ID is present.
+    Exists(id ID) (bool, error)
+
+    // Delete removes a loose object. Objects in packs cannot be deleted
+    // individually; use GC for pack pruning.
+    Delete(id ID) error
+
+    // Repack consolidates loose objects into a new pack file.
+    // Objects reachable from any ref are retained; unreachable objects
+    // are dropped if olderThan has elapsed since their last access.
+    Repack(ctx context.Context, olderThan time.Duration) (RepackStats, error)
+}
+
+type RepackStats struct {
+    ObjectsPacked  int
+    ObjectsPruned  int
+    BytesBefore    int64
+    BytesAfter     int64
+    DeltasCreated  int
+}
+```
+
+### 5.2 DeltaEngine
+
+Delta base selection uses a **hybrid strategy** (resolved in §13):
+
+1. **Fast path — ancestor-first:** always attempt to diff against the previous version of the same file in the parent commit. This is O(1) base lookup and covers the common case.
+2. **Similarity fallback:** if the ancestor delta would exceed 60% of the raw file size (i.e. the files are too different), run a Rabin fingerprint similarity pass over candidate blobs in the store to find a better base. This recovers savings on renamed, copied, or heavily refactored files.
+
+The similarity pass is only triggered when the ancestor delta exceeds the threshold, keeping the common case fast.
+
+```go
+// DeltaEngine computes and applies deltas for storage-efficient diffing.
+type DeltaEngine interface {
+    // Diff computes a DeltaObject from src to dst using the hybrid base
+    // selection strategy: ancestor-first, with a Rabin similarity fallback
+    // if the ancestor delta exceeds DeltaSizeThreshold of the raw dst size.
+    // ancestorID is the blob ID of the previous version of this file (may be zero).
+    // Returns nil delta if no strategy produces a delta smaller than raw dst.
+    Diff(src, dst []byte, ancestorID ID, store ObjectStore) (*DeltaObject, error)
+
+    // Apply reconstructs the target blob by applying delta to the base.
+    Apply(base []byte, delta *DeltaObject) ([]byte, error)
+
+    // Resolve fully reconstructs a blob, following delta chains up to MaxDeltaDepth.
+    // Streams directly from pack files without full inflate when possible.
+    Resolve(store ObjectStore, id ID) ([]byte, error)
+}
+
+const (
+    MaxDeltaDepth      = 50
+    // DeltaSizeThreshold is the ancestor-delta-to-raw-size ratio above which
+    // the similarity fallback is triggered.
+    DeltaSizeThreshold = 0.60
+)
+```
+
+### 5.3 Index
+
+The Index is the mutable staging area between the working directory and commits. It is persisted as a **binary format** (resolved in §13) with a versioned header for forward compatibility. A companion `fitfs index dump --json` subcommand provides human-readable output for debugging without paying a JSON parse cost at runtime.
+
+Each index entry records the inode number alongside the blob ID, enabling `fitfs status` to detect out-of-band renames and hardlink promotions in O(1) without rehashing the file.
+
+```go
+// Index manages the staging state of the working directory.
+type Index interface {
+    // Stage adds or updates a path in the index, computing its blob ID.
+    Stage(path string) error
+
+    // Unstage removes a path from the index (reverts to HEAD state).
+    Unstage(path string) error
+
+    // Status returns the diff between the index and HEAD, and between
+    // the working directory and the index.
+    // For hardlinked files, Status checks os.Stat(path).Nlink to detect
+    // whether a file is still shared (Nlink > 1) or has been privately promoted.
+    Status() (IndexStatus, error)
+
+    // Snapshot serializes the current index as a TreeObject hierarchy
+    // and writes it to the object store. Returns the root tree ID.
+    Snapshot(store ObjectStore) (ID, error)
+
+    // Load replaces the in-memory index state from a commit's tree.
+    Load(store ObjectStore, treeID ID) error
+}
+
+// IndexEntry is a single record in the binary index.
+// On-disk layout: fixed-width, mmap-able, sorted by path hash for O(log n) lookup.
+type IndexEntry struct {
+    BlobID  ID          // SHA-256 of the file's content blob
+    Inode   uint64      // inode number — used to detect renames and hardlink state
+    Nlink   uint32      // link count at last stage; >1 means file is still shared
+    Mode    FileMode    // unix permission bits
+    Size    int64       // file size in bytes
+    MtimeNs int64       // modification time (nanoseconds, UTC)
+    Shared  bool        // true if this file was linked (not written) during clone
+    Path    string      // relative path from repo root
+}
+
+type IndexStatus struct {
+    Staged    []FileChange  // index vs HEAD
+    Unstaged  []FileChange  // working dir vs index
+    Untracked []string      // paths not in index
+}
+
+type FileChange struct {
+    Path   string
+    Change ChangeKind       // Added | Modified | Deleted | Renamed
+    OldID  ID              // zero value if Added
+    NewID  ID              // zero value if Deleted
+}
+
+type ChangeKind uint8
+const (
+    Added    ChangeKind = iota
+    Modified
+    Deleted
+    Renamed
+)
+```
+
+**Binary index format on disk:**
+
+```
+[4 bytes: magic "FIDX"]
+[4 bytes: version uint32]
+[4 bytes: entry count uint32]
+[N × fixed-width IndexEntry records]
+[32 bytes: SHA-256 checksum of all preceding bytes]
+```
+
+### 5.4 CheckoutEngine (Core Spec Target)
+
+```go
+// CheckoutEngine materializes a commit's tree into the working directory
+// with maximum storage efficiency.
+type CheckoutEngine interface {
+    // Checkout switches the working directory to the given commit ref or ID.
+    // It diffs the current HEAD tree against the target tree and only
+    // writes files that have changed. Unchanged files (same blob ID) are
+    // left untouched on disk.
+    Checkout(ctx context.Context, target Ref) (CheckoutResult, error)
+
+    // CheckoutPath partially checks out a single path pattern from target,
+    // leaving the rest of the working directory unchanged.
+    CheckoutPath(ctx context.Context, target Ref, pattern string) (CheckoutResult, error)
+
+    // DryRun returns what Checkout would do without modifying the filesystem.
+    DryRun(ctx context.Context, target Ref) (CheckoutResult, error)
+}
+
+type CheckoutResult struct {
+    FilesWritten   int
+    FilesDeleted   int
+    FilesSkipped   int      // unchanged (same blob ID, no write needed)
+    BytesWritten   int64
+    BytesSaved     int64    // bytes not written due to dedup/skip
+    DeltasResolved int
+    Duration       time.Duration
+    Conflicts      []Conflict
+}
+
+type Conflict struct {
+    Path    string
+    Kind    ConflictKind
+    OursID  ID
+    TheirsID ID
+}
+
+type ConflictKind uint8
+const (
+    ModifyModify ConflictKind = iota  // both sides modified
+    DeleteModify                       // one side deleted, other modified
+    AddAdd                            // both sides added with different content
+)
+```
+
+### 5.5 Repository (Top-Level Facade)
+
+```go
+// Repository is the top-level entry point for all fitfs operations.
+type Repository interface {
+    // Init initializes a new empty repository at path.
+    Init(path string, opts InitOptions) error
+
+    // Open opens an existing repository.
+    Open(path string) (Repository, error)
+
+    // Commit creates a new commit from the current index state.
+    Commit(msg string, author Identity) (ID, error)
+
+    // Checkout switches HEAD to the given ref.
+    Checkout(ctx context.Context, ref Ref) (CheckoutResult, error)
+
+    // Log returns commits reachable from ref, newest first.
+    Log(ref Ref, limit int) ([]CommitObject, error)
+
+    // Diff returns a TreeDiff between two commits.
+    Diff(from, to ID) ([]FileChange, error)
+
+    // GC runs garbage collection: repacks objects and prunes unreachable ones.
+    // GC MUST NOT prune objects still referenced by any registered worktree.
+    GC(ctx context.Context) (RepackStats, error)
+
+    Objects()   ObjectStore
+    Index()     Index
+    Head()      (Ref, error)
+    Worktrees() WorktreeManager
+}
+```
+
+### 5.6 WorktreeManager
+
+```go
+// WorktreeManager creates and manages lightweight linked clones of a repository.
+type WorktreeManager interface {
+    // Add creates a new lightweight clone of the repository at destPath,
+    // checked out at the given ref. Files are hardlinked (or reflinked if
+    // the filesystem supports it). Only .fitfs/ metadata is copied; working
+    // files are linked in-place.
+    //
+    // Add completes in O(number of files) time for linking, not O(total bytes).
+    Add(ctx context.Context, destPath string, ref Ref, opts WorktreeOptions) (WorktreeInfo, error)
+
+    // Remove deregisters a worktree and optionally deletes its directory.
+    // Safe to call even if the worktree directory no longer exists.
+    Remove(id string, deleteDir bool) error
+
+    // List returns all registered worktrees and their current status.
+    List() ([]WorktreeInfo, error)
+
+    // Lock prevents GC from pruning objects needed by the given worktree.
+    Lock(id string) error
+
+    // Unlock allows GC to consider the worktree's exclusive objects for pruning.
+    Unlock(id string) error
+
+    // Prune removes records for worktrees whose directories no longer exist.
+    Prune() ([]string, error)
+}
+
+type WorktreeOptions struct {
+    // LinkStrategy controls how files are shared. Auto selects the best
+    // strategy supported by the filesystem (Reflink > Hardlink > Symlink).
+    LinkStrategy LinkStrategy
+
+    // Detach creates the worktree with a detached HEAD (no branch tracking).
+    Detach bool
+}
+
+type LinkStrategy uint8
+
+const (
+    // LinkAuto tries Reflink first, falls back to Hardlink, then Symlink.
+    LinkAuto LinkStrategy = iota
+    LinkReflink
+    LinkHardlink
+    LinkSymlink   // least preferred; modifications visible across both sides
+)
+
+type WorktreeInfo struct {
+    ID           string
+    Path         string
+    Head         Ref
+    CommitID     ID
+    Locked       bool
+    LinkedFiles  int       // total files shared with origin
+    PrivateFiles int       // files that have diverged (been modified in this worktree)
+    Strategy     LinkStrategy
+}
+```
+
+### 5.7 LinkedObjectStore
+
+A lightweight clone reads objects from the origin's object store. The `LinkedObjectStore` wraps the shared store and intercepts writes so that new objects created in the worktree are written to the worktree's own local store rather than the origin's.
+
+```go
+// LinkedObjectStore composes a read-only shared store (origin) with a
+// writable local store (worktree-specific). Reads check local first,
+// then fall through to shared. Writes always go to local.
+type LinkedObjectStore interface {
+    ObjectStore  // full ObjectStore interface
+
+    // SharedStore returns the read-only origin object store.
+    SharedStore() ObjectStore
+
+    // LocalStore returns the worktree's private writable object store.
+    LocalStore() ObjectStore
+
+    // LocalStats returns storage usage split between shared and local objects.
+    LocalStats() LinkedStoreStats
+}
+
+type LinkedStoreStats struct {
+    SharedObjects int
+    LocalObjects  int
+    SharedBytes   int64
+    LocalBytes    int64
+}
+```
+
+---
+
+## 6. Concurrency & Locking
+
+All locking decisions are resolved in §13. This section specifies the required implementation behaviour.
+
+### 6.1 Ref Locking (Q3 — resolved)
+
+Ref writes use **`.lock` file locking** (Git-style):
+
+- To update a ref at `refs/heads/<branch>`, the writer first creates `refs/heads/<branch>.lock` exclusively (`os.OpenFile` with `O_CREATE|O_EXCL`). If the file already exists, the writer retries with exponential backoff up to 2 seconds, then returns `ErrRefLocked`.
+- The writer atomically renames the `.lock` file over the target ref file on success, or removes it on failure.
+- On startup, `fitfs` scans for `.lock` files older than **30 seconds** and removes them as stale.
+- This approach is portable across NFS, Docker volumes, and all POSIX VFS implementations.
+
+```go
+var (
+    ErrRefLocked     = errors.New("fitfs: ref is locked by another process")
+    RefLockTimeout   = 2 * time.Second
+    StaleLockAge     = 30 * time.Second
+)
+```
+
+### 6.2 GC Locking (Q6 — resolved)
+
+GC uses an **exclusive `flock` on `.fitfs/objects/gc.lock`**:
+
+- All object store operations that write to the store acquire a **shared flock** on `gc.lock`. Reads do not acquire any lock.
+- `GC` acquires an **exclusive flock** on `gc.lock`, blocking until all in-progress writes complete. This serializes GC with respect to concurrent object writes.
+- A companion `gc.pid` file is written alongside `gc.lock` containing the GC process PID. On the next invocation, if `gc.lock` exists but the PID in `gc.pid` is no longer alive (`kill(pid, 0)` returns `ESRCH`), the lock is forcibly cleared before proceeding.
+- **NFS is unsupported for GC** in v0.3 — `flock` semantics are unreliable over NFS. Document this explicitly; the epoch-counter approach is deferred to a future version.
+
+```go
+// GCLocker manages the exclusive GC lock on the shared object store.
+type GCLocker interface {
+    // AcquireExclusive acquires the GC lock for a GC run.
+    // Clears a stale lock if the recorded PID is no longer alive.
+    AcquireExclusive(ctx context.Context) error
+
+    // AcquireShared acquires a shared lock for an object write.
+    AcquireShared(ctx context.Context) error
+
+    // Release releases the held lock (shared or exclusive).
+    Release() error
+}
+```
+
+### 6.3 Worktree Ref Namespace (Q7 — resolved)
+
+Clones are **isolated by default** — their commits never touch origin refs directly:
+
+- Each clone's commits land in `.fitfs/worktrees/<uuid>/heads/` within the origin, not in `refs/heads/`.
+- The clone's own `.fitfs/refs/heads/` is the working view; it is synced to the origin's worktree namespace on commit.
+- Writing to an origin branch from a clone requires an explicit `fitfs worktree push <branch>` command (deferred to a future milestone). This command performs a fast-forward check and rejects with `ErrPushRejected` if the origin branch has diverged.
+- This mirrors Git's worktree model and prevents accidental origin corruption from concurrent clone commits.
+
+```go
+var ErrPushRejected = errors.New("fitfs: push rejected: origin branch has diverged")
+```
+
+---
+
+## 7. Checkout Algorithm (Detailed)
+
+The `Checkout` operation is the primary optimization surface. The algorithm MUST follow these steps:
+
+### Step 1 — Resolve Target Tree
+1. Resolve `target` ref → Commit ID → root Tree ID.
+2. Resolve current `HEAD` → Commit ID → root Tree ID (may be nil for initial checkout).
+
+### Step 2 — Tree Diff
+3. Walk both trees recursively, comparing entries by name and `ObjID`.
+4. Classify each file as: **Unchanged** (same ObjID) | **Modified** | **Added** | **Deleted**.
+5. Unchanged files: record as skipped. **Do not read or write them.**
+
+### Step 3 — Batch Object Prefetch
+6. Collect all blob/delta IDs needed for Modified and Added files.
+7. Query ObjectStore in a single batched read to determine which objects are in packs vs loose.
+8. For pack objects: use the pack index for O(log n) offset lookup, then **stream-decompress directly from the pack file into the output file descriptor** — do not fully inflate into memory. This keeps memory usage constant per worker regardless of file size (resolved Q4).
+9. For loose objects: fully inflate to memory (simpler; loose objects are small and infrequent after GC).
+10. For delta chains: resolve via `DeltaEngine.Resolve`, which follows the chain up to `MaxDeltaDepth`.
+
+### Step 4 — Parallel Materialization
+11. Use a worker pool capped at `min(runtime.NumCPU(), 8)` to bound concurrent open file descriptors.
+12. Each write MUST be atomic: write to `.fitfs/tmp/<random>`, then `os.Rename` to final path.
+13. Set file mode from `TreeEntry.Mode`.
+14. For hardlinked files in a clone: before writing, call `os.Stat(path)`. If `Nlink > 1`, call `os.Remove(path)` first to break the hardlink, then write the private copy (resolved Q5).
+
+### Step 5 — Cleanup
+15. Delete all paths classified as Deleted from the working directory.
+16. Remove empty directories left behind by deletions.
+17. Update `HEAD` and the `index` to reflect the new state. Record inode numbers in all index entries.
+
+### Step 6 — Conflict Detection
+18. Before overwriting any file, compare its on-disk content hash to the index's recorded hash.
+19. If they differ (user has local modifications), record a Conflict and skip the write.
+20. Surface all conflicts in `CheckoutResult.Conflicts`.
+
+---
+
+## 8. Lightweight Clone Algorithm (Detailed)
+
+`WorktreeManager.Add` MUST execute the following steps. The entire operation should feel instantaneous for repositories with thousands of files, since no file content is copied.
+
+### Step 1 — Preflight Checks
+1. Verify the origin repository is valid and not bare.
+2. Verify `destPath` does not already exist, or is an empty directory.
+3. Detect filesystem capabilities at `destPath`: probe for reflink support (`ioctl_ficlonerange` on Linux, `clonefile` on macOS), then hardlink support (`os.Link`). Record detected `LinkStrategy`.
+
+### Step 2 — Initialize Worktree Metadata
+4. Create `<destPath>/.fitfs/` directory.
+5. Write `<destPath>/.fitfs/config` with:
+   - `objectstore = "<absolute path to origin .fitfs/objects>"`
+   - `origin = "<absolute path to origin>"`
+   - `link_strategy = "<detected strategy>"`
+6. Write `<destPath>/.fitfs/worktree-id` with a new UUID v4.
+7. Initialize an empty index at `<destPath>/.fitfs/index`.
+8. Resolve `ref` → Commit ID. Write `<destPath>/.fitfs/HEAD`.
+
+### Step 3 — Register with Origin
+9. Create `<origin>/.fitfs/worktrees/<uuid>/record` containing a serialized `WorktreeRecord`.
+10. Acquire a file lock on the origin's worktree registry for the duration of steps 9–10.
+
+### Step 4 — Link Working Files
+11. Walk the target commit's root Tree recursively.
+12. For each file entry, create the corresponding directory in `destPath` if needed.
+13. For each file, apply the link strategy in order:
+    - **Reflink:** `copy_file_range` / `clonefile` from origin working file to dest path.
+    - **Hardlink:** `os.Link(originFilePath, destFilePath)`.
+    - **Symlink (fallback):** `os.Symlink(originFilePath, destFilePath)` — note that symlinks mean modifications in either repo are visible to both; document this clearly.
+14. If the origin working file does not exist on disk (e.g. origin was never fully checked out), materialize the blob from the object store into destPath directly (no link).
+15. Set file mode from `TreeEntry.Mode` on each created file.
+
+### Step 5 — Populate Index
+16. Load the linked index from the target commit's tree (same as a normal checkout Load).
+17. For hardlink/reflink files, record their blob IDs in the index. Mark them with a `Shared` flag so the checkout engine knows they originated from a link, not a write.
+
+### Step 6 — Finalize
+18. Write `destPath/.fitfs/HEAD` and set refs to match the checked-out state.
+19. Return `WorktreeInfo` with link counts.
+
+### Clone Performance Targets
+
+| Operation | Target |
+|-----------|--------|
+| Time to create a 10,000-file clone (hardlink) | < 500 ms |
+| Time to create a 10,000-file clone (reflink) | < 2 s |
+| Extra disk space for an unmodified clone | < 1 MB (metadata only) |
+| Extra disk space per modified file | Size of the modified file only |
+
+---
+
+## 9. Storage Efficiency Rules
+
+These rules MUST be enforced by the implementation:
+
+| Rule | Requirement |
+|------|-------------|
+| **Deduplication** | A blob with a given SHA-256 is stored exactly once, regardless of how many files or commits reference it |
+| **Delta threshold** | A delta is stored instead of a full blob only if `delta.Size < blob.Size * 0.9` |
+| **Delta similarity fallback** | If the ancestor delta exceeds 60% of the raw file size, a Rabin fingerprint similarity pass selects a better base before falling back to storing a full blob |
+| **Delta depth cap** | No delta chain may exceed depth 50 |
+| **Pack streaming** | Checkout reads from pack files by streaming decompression directly to disk — objects are never fully inflated into memory during checkout |
+| **Lazy materialization** | Files not accessed since last checkout are not re-written during checkout |
+| **Pack on GC** | After GC, no more than 1000 loose objects should remain |
+| **Compression** | All objects on disk are zstd-compressed (level 3 default) |
+| **Clone zero-copy** | Creating a lightweight clone MUST NOT copy any file content for unmodified files; only filesystem metadata (links or reflinks) is created |
+| **Clone COW isolation** | Modifying a file in a lightweight clone MUST NOT affect the origin's working file. Hardlinks: the engine `os.Remove`s then rewrites as a private copy before the first write. Reflinks: the OS handles this at the block level automatically |
+| **GC worktree safety** | GC MUST NOT prune any object reachable from a registered, locked worktree's HEAD |
+
+---
+
+## 10. User-Facing Feature Requirements
+
+### 10.1 CLI Commands (Minimum Viable)
+
+| Command | Description |
+|---------|-------------|
+| `fitfs init` | Initialize a new repository in the current directory |
+| `fitfs add <path>` | Stage a file or directory |
+| `fitfs commit -m <msg>` | Create a commit from the index |
+| `fitfs checkout <ref>` | Switch working directory to a ref or commit |
+| `fitfs checkout <ref> -- <path>` | Partially check out a path pattern |
+| `fitfs log` | List commits from HEAD |
+| `fitfs diff [<from>] [<to>]` | Show changes between commits or working dir |
+| `fitfs status` | Show staged and unstaged changes; detects hardlink promotion state |
+| `fitfs gc` | Run garbage collection and repack; acquires exclusive GC lock |
+| `fitfs stats` | Show storage efficiency stats (dedup ratio, pack size, delta count) |
+| `fitfs index dump --json` | Print the binary index as human-readable JSON for debugging |
+| `fitfs worktree add <path> [<ref>]` | Create a lightweight clone at `<path>`, checked out at `<ref>` (default: HEAD) |
+| `fitfs worktree list` | List all linked worktrees and their status |
+| `fitfs worktree remove <path>` | Deregister and optionally delete a worktree |
+| `fitfs worktree prune` | Remove records for worktrees whose directories are gone |
+
+### 10.2 `fitfs stats` Output (Example)
+
+```
+Repository:     /home/user/project
+Total objects:  14,302
+  Blobs:        11,201
+  Deltas:        2,890   (delta ratio: 25.8%)
+  Trees:           193
+  Commits:          18
+
+Storage:
+  Pack files:    3       (42.1 MB)
+  Loose objects: 47      (1.2 MB)
+  Total on disk: 43.3 MB
+  Logical size:  189.6 MB
+  Dedup ratio:   4.38x
+
+Worktrees:      2 linked
+  /home/user/project-copy-1   [hardlink]  312 shared / 4 private files
+  /home/user/project-copy-2   [reflink]   312 shared / 0 private files
+```
+
+### 10.3 Conflict Behavior
+
+- Checkout MUST NOT silently overwrite locally modified files.
+- If conflicts are detected, the command exits with code `1` and prints each conflict path.
+- Users may pass `--force` to override and discard local modifications.
+- Users may pass `--stash` to automatically stash local changes before checkout (future milestone).
+
+### 10.4 Lightweight Clone Behavior
+
+- `fitfs worktree add` MUST print the detected link strategy and the number of files linked.
+- If the filesystem does not support hardlinks or reflinks, the command MUST fail with a clear error and suggest `--copy` as an explicit opt-in for a full file copy.
+- Modifying a hardlinked file in a clone MUST trigger a private-copy promotion automatically (break the link, write the new content). The user MUST NOT need to do this manually.
+- Removing a worktree via `fitfs worktree remove` MUST deregister it from the origin so GC is not blocked by it.
+
+---
+
+## 11. Error Types
+
+```go
+var (
+    ErrNotFound          = errors.New("fitfs: object not found")
+    ErrCorrupted         = errors.New("fitfs: object hash mismatch")
+    ErrDeltaDepth        = errors.New("fitfs: delta chain exceeds max depth")
+    ErrConflict          = errors.New("fitfs: checkout conflict in working directory")
+    ErrNotRepo           = errors.New("fitfs: not a fitfs repository")
+    ErrRefNotFound       = errors.New("fitfs: ref not found")
+    ErrRefLocked         = errors.New("fitfs: ref is locked by another process")
+    ErrDetachedHead      = errors.New("fitfs: HEAD is detached")
+    ErrWorktreeExists    = errors.New("fitfs: worktree already exists at path")
+    ErrWorktreeNotFound  = errors.New("fitfs: worktree not registered")
+    ErrNoHardlinkSupport = errors.New("fitfs: filesystem does not support hardlinks")
+    ErrNoReflinkSupport  = errors.New("fitfs: filesystem does not support reflinks")
+    ErrSharedStoreRead   = errors.New("fitfs: cannot read from shared object store")
+    ErrPushRejected      = errors.New("fitfs: push rejected: origin branch has diverged")
+    ErrGCLockHeld        = errors.New("fitfs: GC lock is held by another process")
+)
+```
+
+---
+
+## 12. Non-Goals (v0.3)
+
+The following are explicitly out of scope for this spec version:
+
+- Remote push/pull/clone (network protocol)
+- Merge commits beyond two-parent recording
+- Submodule support
+- File encryption at rest
+- Windows filesystem support (POSIX only for v0.3)
+- FUSE mount interface
+- Cross-device worktrees (origin and clone on different filesystems or volumes)
+- Worktree-to-worktree push/pull (all clones communicate only via the shared object store)
+- GC over NFS (flock is unreliable over NFS; epoch-counter coordination deferred to a future version)
+- `fitfs worktree push` — merging clone commits back into origin branches (deferred to a future milestone)
+
+---
+
+## 13. Resolved Decisions
+
+All questions previously listed as open have been resolved. This section records each decision and its rationale as a permanent part of the spec.
+
+| # | Question | Decision | Rationale |
+|---|----------|----------|-----------|
+| Q1 | Delta base selection strategy | **Hybrid: ancestor-first with Rabin similarity fallback** | Ancestor-first is O(1) and covers the common case. The Rabin similarity pass is triggered only when the ancestor delta exceeds 60% of the raw file size, recovering savings on renamed/copied files without paying the similarity cost in the common case. |
+| Q2 | Index persistence format | **Binary format with versioned header; `fitfs index dump --json` for debugging** | Binary is mmap-able, O(1) seek by path hash, and fast at scale. The `dump` subcommand provides human-readable output without paying a JSON parse cost at runtime. |
+| Q3 | Ref locking mechanism | **`.lock` file locking (Git-style) with 30-second stale-lock timeout** | `O_CREATE\|O_EXCL` + atomic rename is portable across NFS, Docker volumes, and all POSIX VFS implementations. `flock` is unreliable over NFS. Stale-lock cleanup on startup prevents permanent deadlock from crashed writers. |
+| Q4 | Pack reuse during checkout | **Stream-decompress directly from pack file into output fd; worker pool capped at `min(NumCPU, 8)`** | Constant memory per worker regardless of file size. Fall back to full inflate only for loose objects, which are small and infrequent after GC. |
+| Q5 | Hardlink promotion detection | **`os.Stat` inode link-count check at `fitfs status` time; inode number stored in index** | No background daemon or kernel dependency needed. `Nlink > 1` at stat time means the file is still shared; `Nlink == 1` means it has been privately promoted. Inode number in the index enables O(1) rename detection without rehashing. |
+| Q6 | Cross-worktree GC coordination | **Exclusive `flock` on `.fitfs/objects/gc.lock`; companion `gc.pid` for stale-lock recovery** | Serializes GC against concurrent object writes without blocking reads. `gc.pid` allows detection and forcible clearing of a lock left by a crashed GC process. NFS unsupported for GC until an epoch-counter approach is implemented. |
+| Q7 | Worktree commit isolation | **Clones are isolated by default; commits land in `worktrees/<uuid>/heads/`** | Prevents accidental origin corruption from concurrent clone commits. Mirrors Git's worktree model. An explicit `fitfs worktree push` command (future milestone) provides the escape hatch for merging back to origin branches. |
+
+---
+
+*End of Spec v0.3.0*
+
+*End of Spec v0.3.0*
